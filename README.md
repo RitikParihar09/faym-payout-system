@@ -2,113 +2,257 @@
 
 This repository contains a comprehensive Low-Level Design (LLD) and working implementation of a **User Payout Management System** designed for affiliate sales.
 
-The system handles advance payouts for pending sales, reconciliation calculations for approved/rejected sales, withdrawal rate limits (24-hour restriction), and recovery flows for failed/cancelled/rejected withdrawals.
+The system handles:
+1. **10% Advance Payouts** on pending affiliate sales.
+2. **Reconciliation Adjustments** for Approved and Rejected sales.
+3. **24-Hour Withdrawal Restrictions**.
+4. **Asynchronous Withdrawal Status Updates & Recovery Flow** (for failed, cancelled, or rejected withdrawals).
 
 ---
 
 ## 1. System Architecture & Low-Level Design (LLD)
 
-### Database Schemas & Data Models
+We have adopted a modular, layered architecture using **Node.js, Express, and MongoDB (Mongoose)**:
+* **Models**: Define the database schemas, validation rules, and indexes.
+* **Services**: Contain the core business logic, status calculations, and database mutations.
+* **Controllers**: Handle HTTP request parsing, status responses, and error translation.
+* **Routes**: Wire up URL paths to controllers.
 
-We use **MongoDB** with **Mongoose** to define four core entities:
+### Component Relationship Diagram
+The diagram below illustrates the relationship between all components of the system:
 
-#### A. User Model (`User.model.js`)
-Represents the system users, categorized by roles.
-```javascript
-{
-  name: { type: String, required: true },
-  email: { type: String, required: true, unique: true },
-  role: { type: String, enum: ["CREATOR", "ADMIN"], default: "CREATOR" }
-}
-```
+```mermaid
+classDiagram
+    direction TB
+    class User {
+        +ObjectId _id
+        +String name
+        +String email
+        +String role ["CREATOR" | "ADMIN"]
+    }
+    class Wallet {
+        +ObjectId _id
+        +ObjectId user
+        +Number pendingBalance
+        +Number withdrawableBalance
+        +Number totalAdvancePaid
+        +Number totalEarnings
+        +Date lastWithdrawalAt
+    }
+    class Sale {
+        +ObjectId _id
+        +ObjectId user
+        +String brand
+        +Number earning
+        +String status ["PENDING" | "APPROVED" | "REJECTED"]
+        +Boolean advancePaid
+        +Number advanceAmount
+        +Number finalAmount
+        +Boolean isFinalSettled
+    }
+    class Payout {
+        +ObjectId _id
+        +ObjectId user
+        +ObjectId sale
+        +Number amount
+        +String type ["ADVANCE" | "FINAL" | "ADJUSTMENT"]
+        +String status ["PENDING" | "SUCCESS" | "FAILED"]
+        +Date processedAt
+    }
+    class Withdrawal {
+        +ObjectId _id
+        +ObjectId user
+        +Number amount
+        +String status ["PENDING" | "SUCCESS" | "FAILED"]
+        +Date requestedAt
+        +Date completedAt
+    }
+    class Transaction {
+        +ObjectId _id
+        +ObjectId user
+        +String type ["ADVANCE_PAYOUT" | "FINAL_PAYOUT" | "ADJUSTMENT" | "WITHDRAWAL" | "FAILED_WITHDRAWAL_REFUND"]
+        +Number amount
+        +String description
+        +ObjectId referenceId
+    }
 
-#### B. Wallet Model (`Wallet.model.js`)
-Maintains real-time balance calculations for each user.
-```javascript
-{
-  user: { type: mongoose.Schema.Types.ObjectId, ref: "User", unique: true },
-  withdrawableBalance: { type: Number, default: 0 }, // May go negative on rejected adjustment
-  pendingBalance: { type: Number, default: 0 },      // Sum of pending sales (excluding advance payouts)
-  totalAdvancePaid: { type: Number, default: 0 },    // Cumulative advance payouts paid
-  totalEarnings: { type: Number, default: 0 },       // Cumulative earnings from approved sales
-  lastWithdrawalAt: { type: Date, default: null }    // Date of last withdrawal (to enforce rate limits)
-}
-```
-
-#### C. Sale Model (`Sale.model.js`)
-Represents an individual affiliate sale transaction.
-```javascript
-{
-  user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-  brand: { type: String, required: true },
-  earning: { type: Number, required: true },
-  status: { type: String, enum: ["PENDING", "APPROVED", "REJECTED"], default: "PENDING" },
-  advancePaid: { type: Boolean, default: false },
-  advanceAmount: { type: Number, default: 0 },
-  isFinalSettled: { type: Boolean, default: false }
-}
-```
-
-#### D. Payout Model (`Payout.model.js`)
-Logs transaction histories (advance payouts, adjustments, and withdrawals).
-```javascript
-{
-  user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-  sale: { type: mongoose.Schema.Types.ObjectId, ref: "Sale", required: false },
-  amount: { type: Number, required: true },
-  type: { type: String, enum: ["ADVANCE", "FINAL", "ADJUSTMENT", "WITHDRAWAL"], required: true },
-  status: { type: String, enum: ["PENDING", "SUCCESS", "FAILED", "CANCELLED", "REJECTED"], default: "PENDING" },
-  processedAt: { type: Date }
-}
+    User "1" --> "1" Wallet : owns
+    User "1" --> "0..*" Sale : generates
+    User "1" --> "0..*" Payout : receives
+    User "1" --> "0..*" Withdrawal : requests
+    User "1" --> "0..*" Transaction : logs
+    Sale "1" --> "0..1" Payout : triggers
+    Withdrawal "1" --> "0..1" Transaction : tracks
 ```
 
 ---
 
-## 2. API Endpoints
+## 2. Database Schema Specifications
 
-### User Endpoints
-* **`POST /api/users`**: Creates a new user and automatically initializes their wallet.
-  * *Request Body*: `{ "name": "John Doe", "email": "john@example.com", "role": "CREATOR" }`
+We define six schemas in the system:
 
-### Sale Endpoints
-* **`POST /api/sales`**: Creates a new sale with status `PENDING` and adds the earning amount to the user's `pendingBalance`.
-  * *Request Body*: `{ "user": "<user_id>", "brand": "brand_1", "earning": 40 }`
-* **`PUT /api/sales/reconcile/:saleId`**: Performs the reconciliation calculation.
-  * *Request Body*: `{ "status": "APPROVED" }` or `{ "status": "REJECTED" }`
+### A. User (`User.model.js`)
+Stores creator and administrator accounts.
+* `name`: String (Required)
+* `email`: String (Required, Unique, Lowercase)
+* `role`: Enum `["CREATOR", "ADMIN"]` (Default: `"CREATOR"`)
 
-### Payout & Withdrawal Endpoints
-* **`POST /api/payouts/advance/:saleId`**: Triggers a 10% advance payout for a specific sale.
-* **`POST /api/payouts/advance-batch`**: Bulk job to trigger advance payouts for all eligible pending sales.
-* **`POST /api/payouts/withdraw`**: Initiates a withdrawal of funds. Enforces the 24-hour rate limit.
-  * *Request Body*: `{ "userId": "<user_id>", "amount": 50 }`
-* **`PUT /api/payouts/withdraw/:payoutId/status`**: Updates the withdrawal status. If status is updated to `FAILED`, `CANCELLED`, or `REJECTED`, the recovery flow is automatically triggered to refund the wallet and release the 24-hour lock.
-  * *Request Body*: `{ "status": "FAILED" }`
+### B. Wallet (`Wallet.model.js`)
+Tracks the real-time balance sheet for each creator.
+* `user`: ObjectId -> ref `"User"` (Required, Unique)
+* `pendingBalance`: Number (Default: `0`) — Sum of earnings from pending sales.
+* `withdrawableBalance`: Number (Default: `0`) — Balance ready for withdrawal. Can go negative when adjusting for rejected sales.
+* `totalAdvancePaid`: Number (Default: `0`) — Total advances paid out.
+* `totalEarnings`: Number (Default: `0`) — Total final earnings settled from approved sales.
+* `lastWithdrawalAt`: Date (Default: `null`) — Tracks the last time a withdrawal was initiated.
+
+### C. Sale (`Sale.model.js`)
+Represents an affiliate sale generated by a creator.
+* `user`: ObjectId -> ref `"User"` (Required)
+* `brand`: String (Required)
+* `earning`: Number (Required)
+* `status`: Enum `["PENDING", "APPROVED", "REJECTED"]` (Default: `"PENDING"`)
+* `advancePaid`: Boolean (Default: `false`)
+* `advanceAmount`: Number (Default: `0`) — Calculated as `10% of earning`.
+* `finalAmount`: Number (Default: `0`) — Populated upon reconciliation.
+* `isFinalSettled`: Boolean (Default: `false`)
+
+### D. Payout (`Payout.model.js`)
+Logs affiliate commission payout operations.
+* `user`: ObjectId -> ref `"User"` (Required)
+* `sale`: ObjectId -> ref `"Sale"` (Required)
+* `amount`: Number (Required)
+* `type`: Enum `["ADVANCE", "FINAL", "ADJUSTMENT"]` (Required)
+* `status`: Enum `["PENDING", "SUCCESS", "FAILED"]` (Default: `"PENDING"`)
+* `processedAt`: Date
+
+### E. Withdrawal (`Withdrawal.model.js`)
+Logs bank/gateway withdrawal requests.
+* `user`: ObjectId -> ref `"User"` (Required)
+* `amount`: Number (Required)
+* `status`: Enum `["PENDING", "SUCCESS", "FAILED"]` (Default: `"PENDING"`)
+* `requestedAt`: Date (Default: `Date.now`)
+* `completedAt`: Date (Default: `null`)
+
+### F. Transaction (`Transaction.model.js`)
+A clean, unified ledger history of all ledger events.
+* `user`: ObjectId -> ref `"User"` (Required)
+* `type`: Enum `["ADVANCE_PAYOUT", "FINAL_PAYOUT", "ADJUSTMENT", "WITHDRAWAL", "FAILED_WITHDRAWAL_REFUND"]` (Required)
+* `amount`: Number (Required)
+* `description`: String
+* `referenceId`: ObjectId (Refers to Sale or Withdrawal context)
 
 ---
 
-## 3. Design Decisions & Trade-Offs
+## 3. API Documentation
 
-1. **Transactional Integrity vs. Single-Instance Standalone Compatibility**:
-   - *Design Choice*: We implemented a helper utility `runInTransaction` in `src/utils/transaction.js`. It tries executing queries in a mongoose transaction session. If it encounters a standalone server error (e.g. replica sets not configured on local environments), it automatically falls back to atomic non-transactional execution. This ensures seamless operation locally and in production.
-2. **Handling Negative Balance Adjustments**:
-   - *Design Choice*: If a sale is rejected after an advance has already been paid, the user has received money they are not entitled to. We remove the `min: 0` constraint on `withdrawableBalance` to allow a negative balance. This acts as a debt and is cleared automatically when subsequent sales are approved.
-3. **Optimistic Withdrawal Rate Limit Reset**:
-   - *Design Choice*: If a withdrawal transaction fails or is cancelled, the 24-hour limit is reset to allow immediate retry, ensuring users are not locked out due to technical payment provider issues.
+### Users
+#### 1. Create User
+* **Method**: `POST`
+* **URL**: `/api/users`
+* **Body**:
+  ```json
+  {
+    "name": "john_doe",
+    "email": "john@example.com",
+    "role": "CREATOR"
+  }
+  ```
 
 ---
 
-## 4. Setup & Running Tests
+### Sales
+#### 1. Create Sale
+* **Method**: `POST`
+* **URL**: `/api/sales`
+* **Body**:
+  ```json
+  {
+    "user": "60c72b2f9b1d8b2d88888888",
+    "brand": "brand_1",
+    "earning": 40
+  }
+  ```
 
-1. Install dependencies:
+#### 2. Reconcile Sale (Approved / Rejected)
+* **Method**: `PUT`
+* **URL**: `/api/sales/:saleId/reconcile`
+* **Body**:
+  ```json
+  {
+    "status": "APPROVED"
+  }
+  ```
+
+---
+
+### Payouts
+#### 1. Pay 10% Advance
+* **Method**: `POST`
+* **URL**: `/api/payouts/advance/:saleId`
+
+#### 2. Get All Payouts
+* **Method**: `GET`
+* **URL**: `/api/payouts`
+
+---
+
+### Wallet & Transactions
+#### 1. Get Wallet
+* **Method**: `GET`
+* **URL**: `/api/wallets/:userId`
+
+#### 2. Get Transaction History Ledger
+* **Method**: `GET`
+* **URL**: `/api/transactions/:userId`
+
+---
+
+### Withdrawals
+#### 1. Withdraw Money
+* **Method**: `POST`
+* **URL**: `/api/withdrawals`
+* **Body**:
+  ```json
+  {
+    "userId": "60c72b2f9b1d8b2d88888888",
+    "amount": 10
+  }
+  ```
+
+#### 2. Update Withdrawal Status (Failed Payout Recovery Flow)
+* **Method**: `PUT`
+* **URL**: `/api/withdrawals/:withdrawalId/status`
+* **Body**:
+  ```json
+  {
+    "status": "FAILED"
+  }
+  ```
+
+---
+
+## 4. Key Design Decisions & Trade-Offs
+
+1. **Transaction Ledger vs Wallet Cache**:
+   Instead of calculating balances on the fly by scanning all transaction history records (which is slow for scaling systems), we cache real-time state in a `Wallet` model. Any balance update creates both a transactional state update and logs a permanent, immutable record in the `Transaction` ledger to guarantee auditability.
+   
+2. **Negative Wallet Balance (Debt Recovery)**:
+   When an advance payout is processed, the money is moved directly to the user's `withdrawableBalance`. If the sale is later `REJECTED`, the user is not entitled to the advance payout. We deduct the advance amount from their wallet. If they have already withdrawn it, their balance goes negative. This negative balance acts as a debt and is cleared automatically when their next sales are approved.
+
+3. **Optimistic Rate Limit Release**:
+   If a withdrawal fails, is rejected, or is cancelled, keeping the 24-hour rate limit active would block creators due to banking system glitches. Our recovery flow sets `lastWithdrawalAt = null` upon failure, ensuring instant retry availability.
+
+---
+
+## 5. Getting Started
+
+1. Install all dependencies:
    ```bash
    npm install
    ```
-2. Copy `.env.example` to `.env` and set your MongoDB URI.
-3. Run the automated flow test:
-   ```bash
-   node tests/test-flow.js
-   ```
-4. Start the server:
+2. Setup your local MongoDB connection string in `.env` (default is `mongodb://127.0.0.1:27017/faym-payout-system`).
+3. Run the development server:
    ```bash
    npm run dev
    ```
