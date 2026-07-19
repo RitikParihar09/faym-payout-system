@@ -11,13 +11,11 @@ const saleSchema = new mongoose.Schema(
     brand: {
       type: String,
       required: true,
-      trim: true,
     },
 
     earning: {
       type: Number,
       required: true,
-      min: 0,
     },
 
     status: {
@@ -36,6 +34,11 @@ const saleSchema = new mongoose.Schema(
       default: 0,
     },
 
+    finalAmount: {
+      type: Number,
+      default: 0,
+    },
+
     isFinalSettled: {
       type: Boolean,
       default: false,
@@ -47,6 +50,3 @@ const saleSchema = new mongoose.Schema(
 );
 
 export default mongoose.model("Sale", saleSchema);
-
-
-

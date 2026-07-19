@@ -11,24 +11,23 @@ const payoutSchema = new mongoose.Schema(
     sale: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Sale",
-      required: false, // Optional because withdrawals are not tied to a single sale
+      required: true,
     },
 
     amount: {
       type: Number,
       required: true,
-      min: 0,
     },
 
     type: {
       type: String,
-      enum: ["ADVANCE", "FINAL", "ADJUSTMENT", "WITHDRAWAL"],
+      enum: ["ADVANCE", "FINAL", "ADJUSTMENT"],
       required: true,
     },
 
     status: {
       type: String,
-      enum: ["PENDING", "SUCCESS", "FAILED", "CANCELLED", "REJECTED"],
+      enum: ["PENDING", "SUCCESS", "FAILED"],
       default: "PENDING",
     },
 
